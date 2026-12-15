@@ -116,6 +116,52 @@ $ curl -s http://54.180.246.159/health
 OK
 ```
 
+## 미션 요구사항 ↔ 문서 위치
+
+### 4절 기능 요구사항
+
+| 요구사항 | 지킨 방법 | 위치 |
+|---|---|---|
+| 1 — VPC 1개 생성 | `10.0.0.0/16`, 기본 VPC를 쓰지 않고 새로 만듦 | [setup-log 2-1](docs/setup-log.md#2-1-vpc-생성) |
+| 1 — Public Subnet 1개 | `10.0.1.0/24`, `ap-northeast-2a`, 퍼블릭 IP 자동 할당 켬 | [setup-log 2-2](docs/setup-log.md#2-2-퍼블릭-서브넷-생성) |
+| 1 — IGW를 VPC에 연결 | 생성 직후 `Attachments: []` → attach 후 `available` | [setup-log 2-3](docs/setup-log.md#2-3-인터넷-게이트웨이-생성과-연결) |
+| 1 — Route Table에 `0.0.0.0/0 → IGW` | 메인이 아닌 별도 테이블을 만들어 서브넷에 연결 | [setup-log 2-4](docs/setup-log.md#2-4-라우팅-테이블) |
+| 1 — 아웃바운드 통신 가능 | `curl -sI https://example.com` → `HTTP/2 200` | [setup-log 4-4](docs/setup-log.md#4-4-아웃바운드-통신-확인) |
+| 2 — Public Subnet에 EC2 1대 | `t3.micro`, Ubuntu 26.04 LTS, EBS gp3 8GiB | [setup-log 4-2](docs/setup-log.md#4-2-인스턴스-시작) |
+| 2 — SSH 접속 가능 | `hostname`이 프라이빗 IP와 일치, 메타데이터로 교차 확인 | [setup-log 4-3](docs/setup-log.md#4-3-ssh-접속) |
+| 2 — 웹 서버 설치와 실행 상태 | Nginx 1.28.3, `is-active`/`is-enabled`, 80번 리스닝 | [setup-log 5-1](docs/setup-log.md#5-1-nginx-설치) |
+| 2 — `curl http://localhost` 200 | `Content-Length: 4700`이 올린 파일 크기와 일치 | [setup-log 5-3](docs/setup-log.md#5-3-인스턴스-내부-응답-미션-요구사항-2) |
+| 3 — HTTP(80) `0.0.0.0/0` 허용 | 방문자를 미리 알 수 없는 것이 웹 서비스라서 | [setup-log 3-3](docs/setup-log.md#3-3-http80-누구나) |
+| 3 — SSH(22) 개인 IP만 | `112.166.158.21/32`, `checkip`으로 내 IP와 대조 | [setup-log 3-2](docs/setup-log.md#3-2-ssh22-내-ip에서만) |
+| 3 — 전체 포트(0-65535) 개방 규칙 없음 | 조회로 확인, 결과가 빈 목록 | [setup-log 3-4](docs/setup-log.md#3-4-최종-인바운드와-금지-규칙-확인) |
+| 4 — IAM 사용자 1개 사용 | `codyssey-m3-2`, 루트로는 콘솔·CLI 모두 접근 안 함 | [setup-log 1-1](docs/setup-log.md#1-1-사용자-생성) |
+| 4 — EC2/VPC/SG 범위로 제한 | 관리형 대신 커스텀 정책. 액션 50개, 리전 조건 | [setup-log 1-2](docs/setup-log.md#1-2-관리형-정책-대신-커스텀-정책을-만든-이유) |
+| 4 — 무관한 서비스 권한 미부여 | S3·RDS·타 리전·권한 확대 4건이 실제로 차단됨 | [setup-log 1-3](docs/setup-log.md#1-3-권한이-실제로-제한되는지-확인) |
+| 4 — AdministratorAccess 미부여 | 자기 자신에게 붙이려는 시도도 `AccessDenied` | [setup-log 1-3](docs/setup-log.md#1-3-권한이-실제로-제한되는지-확인) |
+| 5 — 외부 접속 검증, 방식 명시 | **(A)** 선택. (B) `/health`도 같이 확인됨 | [setup-log 6](docs/setup-log.md#6-외부-접속-검증-미션-요구사항-5-방식-a) |
+| 6 — 리소스 정리와 근거 | EC2·EBS·EIP·IGW·VPC + IAM·로컬 키까지 | [checklist 4](docs/cleanup-checklist.md#4-정리-후-확인) |
+
+### 2절 산출물 기준
+
+| 기준 | 지킨 방법 |
+|---|---|
+| 다이어그램에 VPC·Subnet·IGW·EC2·SG와 트래픽 흐름 | 5개 요소 전부 + 하단에 ①~⑦ 경로 설명 ([architecture.png](docs/architecture.png)) |
+| 접속 방식(A/B)과 접속 정보를 README에 기재 | 위 "외부 접속 검증" 표 |
+| 접속 결과 스크린샷 1장 이상 | 4장 (IP 접속 · `/health` · HTTPS · `docker ps`) |
+| 트러블슈팅 최소 1건, 증상→가설→검증→조치→결과→재발방지 | 3건 + 차단 재현 실험 ([troubleshooting](docs/troubleshooting.md)) |
+| 정리 체크리스트와 과금 위험 항목 없음 | 17개 항목 전부 확인 ([checklist](docs/cleanup-checklist.md#3-체크리스트)) |
+
+### 5절 보너스
+
+| 기준 | 지킨 방법 | 위치 |
+|---|---|---|
+| 보너스1 — 서브도메인 연결 + HTTPS | Duck DNS + Let's Encrypt, 자동 갱신 dry-run 성공 | [setup-log 8](docs/setup-log.md#8-보너스-1-도메인-연결과-https-적용) |
+| 보너스2 — 컨테이너로 웹 서비스 실행 | 직접 빌드한 `m3-2-portfolio:1.0` | [setup-log 7-3](docs/setup-log.md#7-3-이미지) |
+| 보너스2 — 내부 `curl http://localhost` 200 | 호스트와 컨테이너 양쪽에서 확인 | [setup-log 7-6](docs/setup-log.md#7-6-검증) |
+| 보너스2 — 외부 접속 또는 `/health` 200 | 둘 다 확인 | [setup-log 7-6](docs/setup-log.md#7-6-검증) |
+| 보너스2 — 이미지명·실행 방식·포트 매핑 기재 | 위 "보너스 2" 표 | [setup-log 7-4](docs/setup-log.md#7-4-컨테이너-실행과-포트-매핑) |
+| 보너스2 — 검증 스크린샷 2장 이상 | `docker ps` + 외부 `/health` | 위 스크린샷 |
+
 ## 문서
 
 | 파일 | 내용 |
