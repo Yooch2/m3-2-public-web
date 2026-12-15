@@ -1036,3 +1036,145 @@ Nginx는 `1.27.5`다. 바깥에서는 프록시만 보이고 뒤에 무엇이 �
 |---|---|
 | (A) 브라우저로 `http://54.180.246.159` | 포트폴리오 페이지 정상 표시 |
 | (B) `GET http://54.180.246.159/health` | `200`, 본문 `OK` |
+
+## 8. (보너스 1) 도메인 연결과 HTTPS 적용
+
+### 8-1. 서브도메인
+
+무료 동적 DNS 서비스인 Duck DNS에서 `yooch-m3-2.duckdns.org`를 만들고 인스턴스의
+퍼블릭 IP를 가리키게 했다.
+
+```
+$ dig +short yooch-m3-2.duckdns.org
+54.180.246.159
+```
+
+`sslip.io`나 `nip.io`처럼 IP가 이름에 박혀 있어 가입 없이 쓰는 서비스도 있는데 쓰지
+않았다. Let's Encrypt는 "등록 도메인 하나당 일정 기간 발급 수"에 한도를 두는데,
+그런 서비스는 전 세계 사용자가 같은 등록 도메인(`sslip.io`)을 공유해서 한도에 걸릴 수
+있기 때문이다. `duckdns.org`는 Public Suffix List에 올라 있어서 서브도메인 하나하나가
+별개의 등록 도메인으로 취급되고, 한도도 따로 센다.
+
+```
+$ curl -s https://publicsuffix.org/list/public_suffix_list.dat | grep -E "^(sslip\.io|nip\.io|duckdns\.org)$"
+duckdns.org
+```
+
+### 8-2. 인증서 발급 전 준비
+
+**보안 그룹에 443 열기**
+
+```
+$ aws ec2 authorize-security-group-ingress --group-id sg-05b28a66f73927067 \
+    --ip-permissions "IpProtocol=tcp,FromPort=443,ToPort=443,IpRanges=[{CidrIp=0.0.0.0/0,Description='public web tls'}]"
+```
+
+**certbot 설치**
+
+```
+$ sudo apt-get install -y -qq certbot python3-certbot-nginx
+$ certbot --version
+certbot 4.0.0
+```
+
+**server_name을 도메인으로 바꾸기**
+
+`certbot --nginx`는 `-d`로 준 도메인이 `server_name`에 있는 블록을 찾아서 고친다.
+`server_name _;`인 채로 두면 블록을 못 찾아 실패하므로 먼저 바꿔 두었다.
+
+### 8-3. 발급
+
+```
+$ sudo certbot --nginx -d yooch-m3-2.duckdns.org --non-interactive --agree-tos \
+    --register-unsafely-without-email --redirect
+Account registered.
+Requesting a certificate for yooch-m3-2.duckdns.org
+
+Successfully received certificate.
+Certificate is saved at: /etc/letsencrypt/live/yooch-m3-2.duckdns.org/fullchain.pem
+Key is saved at:         /etc/letsencrypt/live/yooch-m3-2.duckdns.org/privkey.pem
+This certificate expires on 2027-03-15.
+Certbot has set up a scheduled task to automatically renew this certificate in the background.
+
+Successfully deployed certificate for yooch-m3-2.duckdns.org to /etc/nginx/sites-enabled/default
+Congratulations! You have successfully enabled HTTPS on https://yooch-m3-2.duckdns.org
+```
+
+이메일 없이 등록(`--register-unsafely-without-email`)한 이유는 이 실습이 끝나면
+인스턴스를 지울 것이라서다. 실제로 운영하는 서버라면 이메일을 등록해 만료 임박 알림을
+받아야 한다. 알림이 없으면 갱신이 조용히 실패했을 때 90일 뒤 사이트가 통째로 멈춘다.
+
+발급이 되려면 80번 포트로 Let's Encrypt가 보낸 요청이 이 서버에 닿아야 한다
+(HTTP-01 방식). 앞에서 80번을 `0.0.0.0/0`으로 열어 둔 것이 여기서 쓰인다. 보안 그룹을
+내 IP로만 열어 뒀다면 발급 단계에서 막혔을 것이다.
+
+### 8-4. 인증서 확인
+
+```
+$ echo | openssl s_client -connect yooch-m3-2.duckdns.org:443 \
+    -servername yooch-m3-2.duckdns.org 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+subject=CN=yooch-m3-2.duckdns.org
+issuer=C=US, O=Let's Encrypt, CN=YE1
+notBefore=Dec 15 12:09:57 2026 GMT
+notAfter=Mar 15 12:09:56 2027 GMT
+```
+
+- 발급 대상(`subject`)이 내 도메인이고
+- 발급자(`issuer`)가 Let's Encrypt이며
+- 유효 기간이 90일이다 (Let's Encrypt는 90일짜리만 준다)
+
+![HTTPS로 접속한 브라우저 화면](images/https-browser.png)
+
+주소창에 `yooch-m3-2.duckdns.org`가 있고, 앞에서 IP로 접속했을 때 나오던 "주의 요함"
+표시가 사라졌다.
+
+### 8-5. 자동 갱신
+
+```
+$ systemctl list-timers certbot* --no-pager
+NEXT                        LEFT LAST PASSED UNIT          ACTIVATES
+Wed 2026-12-16 02:16:36 UTC  13h -         - certbot.timer certbot.service
+
+$ sudo certbot renew --dry-run
+Congratulations, all simulated renewals succeeded:
+  /etc/letsencrypt/live/yooch-m3-2.duckdns.org/fullchain.pem (success)
+```
+
+`--dry-run`은 실제로 발급받지 않고 갱신 절차만 그대로 밟아 본다. 90일 뒤에 처음
+갱신이 돌 때 실패하는 것보다, 지금 한 번 돌려 보고 성공을 확인해 두는 쪽이 낫다.
+
+### 8-6. 최종 설정
+
+certbot이 자동으로 고쳐 놓은 설정은 퍼블릭 IP로 직접 들어온 요청에 404를 돌려줬다.
+미션 요구사항 5의 (A)가 깨지는 문제라 설정을 직접 정리했다. 경위는
+[troubleshooting.md](troubleshooting.md) 3번에 있다.
+
+정리한 설정은 [infra/nginx/m3-2-site.conf](../infra/nginx/m3-2-site.conf)이고,
+컨테이너로 넘기는 부분은 HTTP/HTTPS 양쪽에서 같아서
+[infra/nginx/proxy-to-container.conf](../infra/nginx/proxy-to-container.conf)로 빼서
+`include`했다. 서버 블록은 셋이다.
+
+| 블록 | 받는 요청 | 하는 일 |
+|---|---|---|
+| `listen 80; server_name <도메인>` | 도메인으로 온 평문 | `301` → HTTPS |
+| `listen 80 default_server; server_name _` | 이름이 안 맞는 평문(= IP 직접 접속) | 사이트를 그대로 응답 |
+| `listen 443 ssl; server_name <도메인>` | HTTPS | 사이트를 응답 |
+
+### 8-7. 최종 동작 확인
+
+```
+$ for u in "http://54.180.246.159" "http://54.180.246.159/health" \
+           "http://yooch-m3-2.duckdns.org" "https://yooch-m3-2.duckdns.org" \
+           "https://yooch-m3-2.duckdns.org/health"; do
+    printf "%-45s → HTTP %s\n" "$u" "$(curl -s -o /dev/null -w '%{http_code}' "$u")"
+  done
+http://54.180.246.159                         → HTTP 200
+http://54.180.246.159/health                  → HTTP 200
+http://yooch-m3-2.duckdns.org                 → HTTP 301
+https://yooch-m3-2.duckdns.org                → HTTP 200
+https://yooch-m3-2.duckdns.org/health         → HTTP 200
+
+$ curl -sI http://yooch-m3-2.duckdns.org | grep -iE "^(HTTP|location)"
+HTTP/1.1 301 Moved Permanently
+Location: https://yooch-m3-2.duckdns.org/
+```
