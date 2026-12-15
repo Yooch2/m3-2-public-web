@@ -517,3 +517,173 @@ $ aws ec2 describe-security-group-rules --filters Name=group-id,Values=sg-05b28a
 유출되면 보안 그룹과 상관없이 콘솔/API로 인스턴스를 새로 만들거나 지울 수 있다.
 그래서 둘 중 하나만 조여서는 부족하고, 이번 실습에서도 양쪽을 다 좁혔다.
 
+## 4. 인스턴스 생성과 접속
+
+### 4-1. 키페어
+
+```
+$ aws ec2 create-key-pair --key-name m3-2-key --query 'KeyMaterial' --output text > ~/.ssh/m3-2-key.pem
+$ chmod 400 ~/.ssh/m3-2-key.pem
+$ ls -l ~/.ssh/m3-2-key.pem
+-r--------  1 ych  staff  1679 12월 15 21:47 /Users/ych/.ssh/m3-2-key.pem
+
+$ aws ec2 describe-key-pairs --key-names m3-2-key \
+    --query 'KeyPairs[].{Name:KeyName,ID:KeyPairId,Type:KeyType,Created:CreateTime,Fingerprint:KeyFingerprint}'
+[
+    {
+        "Name": "m3-2-key",
+        "ID": "key-09d4aa5b2d569e764",
+        "Type": "rsa",
+        "Created": "2026-12-15T12:47:41.257000+00:00",
+        "Fingerprint": "c9:eb:df:11:e8:5e:14:a5:06:87:d8:91:dd:53:ad:f0:ec:cc:72:ec"
+    }
+]
+```
+
+CLI로 만들면 프라이빗 키가 표준 출력으로 한 번만 나오므로 바로 `~/.ssh/`에 저장하고
+권한을 400으로 바꿨다. AWS는 프라이빗 키를 보관하지 않아서 이 파일을 잃어버리면 같은
+키로는 다시 접속할 수 없다. 저장소에는 `.gitignore`의 `*.pem`으로 올라가지 않게 막았다.
+
+### 4-2. 인스턴스 시작
+
+```
+$ aws ec2 run-instances \
+    --image-id ami-092b1329d209924aa \
+    --instance-type t3.micro \
+    --key-name m3-2-key \
+    --subnet-id subnet-0fe1ed7254c1c6902 \
+    --security-group-ids sg-05b28a66f73927067 \
+    --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=8,VolumeType=gp3,DeleteOnTermination=true}' \
+    --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=m3-2-web}]' \
+                         'ResourceType=volume,Tags=[{Key=Name,Value=m3-2-web-root}]' \
+    --query 'Instances[].{ID:InstanceId,Type:InstanceType,AZ:Placement.AvailabilityZone,State:State.Name,Subnet:SubnetId,PrivateIP:PrivateIpAddress,AMI:ImageId}'
+[
+    {
+        "ID": "i-0d0ada21ca43533ce",
+        "Type": "t3.micro",
+        "AZ": "ap-northeast-2a",
+        "State": "pending",
+        "Subnet": "subnet-0fe1ed7254c1c6902",
+        "PrivateIP": "10.0.1.60",
+        "AMI": "ami-092b1329d209924aa"
+    }
+]
+```
+
+고른 값과 이유다.
+
+- `t3.micro`: 미션이 지정한 프리 티어 대상 인스턴스
+- `ami-092b1329d209924aa`: Canonical 공식 Ubuntu 26.04 LTS. 목록에 더 최신인 26.10이
+  있었지만 LTS가 아니라서 골랐다 (Ubuntu는 짝수 해 4월 릴리스가 LTS다)
+- 볼륨 8GiB `gp3`, `DeleteOnTermination=true`: 미션 권장이 8~10GiB다. 종료 시 같이
+  삭제되게 해 두면 인스턴스만 지우고 볼륨을 남겨 요금이 계속 나가는 사고를 막을 수 있다
+- 볼륨에도 `Name` 태그를 붙였다. 정리할 때 어느 실습 볼륨인지 바로 보이게 하려고다
+
+AMI 이름 확인이다.
+
+```
+$ aws ec2 describe-images --owners 099720109477 \
+    --filters "Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-*-amd64-server-*" "Name=state,Values=available" \
+    --query 'reverse(sort_by(Images,&CreationDate))[:3].{AMI:ImageId,Name:Name,Created:CreationDate}' --output table
+--------------------------------------------------------------------------------------------------------------------------------
+|                                                        DescribeImages                                                        |
++-----------------------+---------------------------+--------------------------------------------------------------------------+
+|          AMI          |          Created          |                                  Name                                    |
++-----------------------+---------------------------+--------------------------------------------------------------------------+
+|  ami-09e4f91adca54d033|  2026-12-15T02:55:27.000Z |  ubuntu/images/hvm-ssd-gp3/ubuntu-stonking-26.10-amd64-server-20261215   |
+|  ami-062548e6dc31c8244|  2026-12-11T10:51:03.000Z |  ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261211      |
+|  ami-092b1329d209924aa|  2026-12-11T06:40:04.000Z |  ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-20261211   |
++-----------------------+---------------------------+--------------------------------------------------------------------------+
+```
+
+`--owners 099720109477`은 Canonical의 계정 번호다. 이걸 빼면 아무나 올린 이미지가
+섞여 나오므로, 같은 이름을 흉내 낸 이미지를 고르지 않으려면 소유자를 지정해야 한다.
+
+실행 상태가 되기를 기다린 뒤 조회했다.
+
+```
+$ aws ec2 wait instance-running --instance-ids i-0d0ada21ca43533ce
+$ aws ec2 describe-instances --instance-ids i-0d0ada21ca43533ce \
+    --query 'Reservations[].Instances[].{State:State.Name,PublicIP:PublicIpAddress,PublicDNS:PublicDnsName,PrivateIP:PrivateIpAddress,Launch:LaunchTime,Vol:BlockDeviceMappings[0].Ebs.VolumeId}'
+[
+    {
+        "State": "running",
+        "PublicIP": "54.180.246.159",
+        "PublicDNS": "ec2-54-180-246-159.ap-northeast-2.compute.amazonaws.com",
+        "PrivateIP": "10.0.1.60",
+        "Launch": "2026-12-15T12:47:43+00:00",
+        "Vol": "vol-01a3d9f5365fe94ab"
+    }
+]
+```
+
+- 퍼블릭 IPv4: `54.180.246.159` (서브넷의 자동 할당 설정 덕분에 받았다)
+- 프라이빗 IPv4: `10.0.1.60` — 내가 만든 서브넷 `10.0.1.0/24` 범위 안이다
+- 시작 시각: 2026-12-15T12:47:43Z (2026-12-15 21:47:43 KST)
+
+상태 검사 두 가지가 모두 통과한 것도 확인했다.
+
+```
+$ aws ec2 wait instance-status-ok --instance-ids i-0d0ada21ca43533ce
+$ aws ec2 describe-instance-status --instance-ids i-0d0ada21ca43533ce \
+    --query 'InstanceStatuses[].{Instance:InstanceStatus.Status,System:SystemStatus.Status}'
+[
+    {
+        "Instance": "ok",
+        "System": "ok"
+    }
+]
+```
+
+### 4-3. SSH 접속
+
+```
+$ ssh -i ~/.ssh/m3-2-key.pem ubuntu@54.180.246.159
+Warning: Permanently added '54.180.246.159' (ED25519) to the list of known hosts.
+
+$ hostname
+ip-10-0-1-60
+$ whoami
+ubuntu
+$ head -2 /etc/os-release
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+NAME="Ubuntu"
+$ uptime
+ 12:50:25 up 2 min,  1 user,  load average: 0.06, 0.10, 0.04
+```
+
+`hostname`이 `ip-10-0-1-60`인데 앞에서 조회한 프라이빗 IP `10.0.1.60`과 같다.
+내 노트북이 아니라 인스턴스 안에서 실행한 것이 이 값으로 확인된다.
+
+인스턴스 스스로 보는 자기 정보도 메타데이터로 확인했다.
+
+```
+$ T=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+      -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+$ for k in instance-id local-ipv4 public-ipv4 placement/availability-zone; do
+    printf "%-28s %s\n" "$k" "$(curl -s -H "X-aws-ec2-metadata-token: $T" \
+      http://169.254.169.254/latest/meta-data/$k)"
+  done
+instance-id                  i-0d0ada21ca43533ce
+local-ipv4                   10.0.1.60
+public-ipv4                  54.180.246.159
+placement/availability-zone  ap-northeast-2a
+```
+
+### 4-4. 아웃바운드 통신 확인
+
+미션 요구사항 1번의 마지막 항목이다.
+
+```
+$ curl -sI https://example.com | head -3
+HTTP/2 200
+date: Tue, 15 Dec 2026 12:50:26 GMT
+content-type: text/html; charset=utf-8
+
+$ curl -s https://checkip.amazonaws.com
+54.180.246.159
+```
+
+두 번째 명령은 "바깥에서 보는 내 주소"를 돌려주는데, 그 값이 인스턴스의 퍼블릭 IP와
+같다. 인스턴스에는 `10.0.1.60`밖에 없는데 밖에서는 `54.180.246.159`로 보인다는 뜻이고,
+사설 IP와 퍼블릭 IP를 바꿔 주는 일을 인터넷 게이트웨이가 한다는 것이 이 한 줄로 확인된다.
