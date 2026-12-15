@@ -3,7 +3,13 @@
 - 실습일: 2026-12-15
 - 리전: 아시아 태평양(서울) `ap-northeast-2`
 - AWS 출력 시각은 UTC라서 뒤에 KST를 괄호로 같이 적었다.
-- 아래 명령은 모두 실습 전용 프로필 `--profile m3-2`로 실행했다.
+- 아래 명령은 모두 실습 전용 IAM 사용자로 실행했다. 명령마다 `--profile`을 붙이지 않은
+  것은 셸에서 환경변수로 먼저 지정했기 때문이다.
+
+```
+$ export AWS_PROFILE=m3-2
+$ export AWS_DEFAULT_REGION=ap-northeast-2
+```
 
 ## 1. 실습용 IAM 사용자와 최소 권한
 
@@ -151,3 +157,239 @@ iam:AttachUserPolicy on resource: user codyssey-m3-2
 액세스 키는 발급 즉시 로컬에만 두었다. 비밀 키는 `aws configure set`으로
 `~/.aws/credentials`의 `[m3-2]` 프로필에만 넣었고, 받아 둔 임시 파일은 `shred -u`로 지웠다.
 저장소에는 키 값이 들어가지 않도록 `.gitignore`에 `credentials*`, `*.env`를 넣어 두었다.
+
+## 2. 네트워크 구성
+
+### 2-1. VPC 생성
+
+```
+$ aws ec2 create-vpc --cidr-block 10.0.0.0/16 \
+    --tag-specifications 'ResourceType=vpc,Tags=[{Key=Name,Value=m3-2-vpc}]' \
+    --query 'Vpc.{ID:VpcId,CIDR:CidrBlock,State:State,Tenancy:InstanceTenancy}'
+{
+    "ID": "vpc-073da2c81325130e7",
+    "CIDR": "10.0.0.0/16",
+    "State": "pending",
+    "Tenancy": "default"
+}
+```
+
+기본 VPC(`172.31.0.0/16`)가 이미 있지만 쓰지 않고 새로 만들었다. 미션이 요구한 것이
+서브넷 `10.0.1.0/24`를 가진 VPC라서이기도 하고, 기본 VPC는 모든 서브넷이 이미 인터넷에
+연결되도록 만들어져 있어서 "라우팅을 붙여야 외부와 통신된다"는 걸 직접 겪어 볼 수 없기
+때문이다.
+
+`10.0.0.0/16`은 사설 주소 대역이라 인터넷에서 바로 찾아올 수 없는 주소다. 그래서 뒤에
+나오는 퍼블릭 IP와 인터넷 게이트웨이가 필요해진다.
+
+VPC 안에서 DNS 이름을 쓸 수 있게 속성 두 개를 확인했다.
+
+```
+$ aws ec2 modify-vpc-attribute --vpc-id vpc-073da2c81325130e7 --enable-dns-hostnames
+
+$ aws ec2 describe-vpc-attribute --vpc-id vpc-073da2c81325130e7 \
+    --attribute enableDnsHostnames --query 'EnableDnsHostnames.Value'
+True
+
+$ aws ec2 describe-vpc-attribute --vpc-id vpc-073da2c81325130e7 \
+    --attribute enableDnsSupport --query 'EnableDnsSupport.Value'
+True
+```
+
+`enableDnsSupport`는 기본으로 켜져 있었고 `enableDnsHostnames`는 꺼져 있어서 켰다.
+이게 꺼져 있으면 인스턴스가 퍼블릭 DNS 이름을 못 받는다. 뒤에서 인스턴스 안에서
+`apt-get`으로 패키지를 받아야 하는데, 이름 해석이 안 되면 그 단계에서 막힌다.
+
+### 2-2. 퍼블릭 서브넷 생성
+
+```
+$ aws ec2 create-subnet --vpc-id vpc-073da2c81325130e7 --cidr-block 10.0.1.0/24 \
+    --availability-zone ap-northeast-2a \
+    --tag-specifications 'ResourceType=subnet,Tags=[{Key=Name,Value=m3-2-public-subnet}]' \
+    --query 'Subnet.{ID:SubnetId,CIDR:CidrBlock,AZ:AvailabilityZone,FreeIPs:AvailableIpAddressCount,MapPublicIP:MapPublicIpOnLaunch}'
+{
+    "ID": "subnet-0fe1ed7254c1c6902",
+    "CIDR": "10.0.1.0/24",
+    "AZ": "ap-northeast-2a",
+    "FreeIPs": 251,
+    "MapPublicIP": false
+}
+```
+
+`/24`는 주소 256개인데 쓸 수 있는 건 251개로 나온다. AWS가 서브넷마다 5개를 가져가기
+때문이다(네트워크 주소, 라우터용, DNS용, 예약, 브로드캐스트 자리).
+
+만든 직후에는 `MapPublicIP`가 `false`다. 이 상태로 인스턴스를 만들면 퍼블릭 IP를 못 받아
+외부에서 접속할 수 없다. 그래서 켰다.
+
+```
+$ aws ec2 modify-subnet-attribute --subnet-id subnet-0fe1ed7254c1c6902 --map-public-ip-on-launch
+
+$ aws ec2 describe-subnets --subnet-ids subnet-0fe1ed7254c1c6902 --query 'Subnets[].MapPublicIpOnLaunch'
+[
+    true
+]
+```
+
+### 2-3. 인터넷 게이트웨이 생성과 연결
+
+```
+$ aws ec2 create-internet-gateway \
+    --tag-specifications 'ResourceType=internet-gateway,Tags=[{Key=Name,Value=m3-2-igw}]' \
+    --query 'InternetGateway.{ID:InternetGatewayId,Attachments:Attachments}'
+{
+    "ID": "igw-0056c21afeb45fb9e",
+    "Attachments": []
+}
+```
+
+만든 직후 `Attachments`가 빈 목록이다. 게이트웨이는 만들기만 해서는 어느 VPC에도
+붙어 있지 않다. VPC에 붙여야 그 VPC의 출입구가 된다.
+
+```
+$ aws ec2 attach-internet-gateway --internet-gateway-id igw-0056c21afeb45fb9e \
+    --vpc-id vpc-073da2c81325130e7
+
+$ aws ec2 describe-internet-gateways --internet-gateway-ids igw-0056c21afeb45fb9e \
+    --query 'InternetGateways[].Attachments[].{VPC:VpcId,State:State}'
+[
+    {
+        "VPC": "vpc-073da2c81325130e7",
+        "State": "available"
+    }
+]
+```
+
+### 2-4. 라우팅 테이블
+
+VPC를 만들면 메인 라우팅 테이블이 하나 같이 생기는데, 거기엔 경로가 하나뿐이다.
+
+```
+$ aws ec2 describe-route-tables --filters Name=vpc-id,Values=vpc-073da2c81325130e7 \
+    --query 'RouteTables[].{ID:RouteTableId,Main:Associations[0].Main,Routes:Routes[].{Dest:DestinationCidrBlock,Target:GatewayId}}'
+[
+    {
+        "ID": "rtb-0103d9dd91fc511ce",
+        "Main": true,
+        "Routes": [
+            {
+                "Dest": "10.0.0.0/16",
+                "Target": "local"
+            }
+        ]
+    }
+]
+```
+
+`10.0.0.0/16 → local`만 있다. VPC 안끼리는 통신되지만 바깥으로 나가는 길은 없다는 뜻이다.
+인터넷 게이트웨이를 VPC에 붙였어도 이 표에 경로가 없으면 패킷은 게이트웨이로 가지 않는다.
+
+메인 테이블을 고치는 대신 퍼블릭용 테이블을 따로 만들었다.
+
+```
+$ aws ec2 create-route-table --vpc-id vpc-073da2c81325130e7 \
+    --tag-specifications 'ResourceType=route-table,Tags=[{Key=Name,Value=m3-2-public-rtb}]' \
+    --query 'RouteTable.{ID:RouteTableId,Routes:Routes[].{Dest:DestinationCidrBlock,Target:GatewayId}}'
+{
+    "ID": "rtb-0f75736e47022a4fd",
+    "Routes": [
+        {
+            "Dest": "10.0.0.0/16",
+            "Target": "local"
+        }
+    ]
+}
+```
+
+메인을 고치면 이 VPC에 서브넷을 하나 더 만들었을 때 그 서브넷도 자동으로 인터넷에
+연결된다. 메인 테이블은 명시적으로 연결하지 않은 서브넷 전부에 적용되기 때문이다.
+인터넷에 열려야 하는 서브넷에만 따로 만든 테이블을 붙이면, 나중에 추가되는 서브넷은
+기본적으로 닫혀 있게 된다.
+
+기본 경로를 넣고 퍼블릭 서브넷에 연결했다.
+
+```
+$ aws ec2 create-route --route-table-id rtb-0f75736e47022a4fd \
+    --destination-cidr-block 0.0.0.0/0 --gateway-id igw-0056c21afeb45fb9e
+{
+    "Return": true
+}
+
+$ aws ec2 associate-route-table --route-table-id rtb-0f75736e47022a4fd \
+    --subnet-id subnet-0fe1ed7254c1c6902 --query '{AssocID:AssociationId,State:AssociationState.State}'
+{
+    "AssocID": "rtbassoc-00386378faf0f79d5",
+    "State": "associated"
+}
+```
+
+결과는 이렇다.
+
+```
+$ aws ec2 describe-route-tables --route-table-ids rtb-0f75736e47022a4fd \
+    --query 'RouteTables[].{ID:RouteTableId,Routes:Routes[].{Dest:DestinationCidrBlock,Target:GatewayId,State:State},Assoc:Associations[].{Subnet:SubnetId,Main:Main}}'
+[
+    {
+        "ID": "rtb-0f75736e47022a4fd",
+        "Routes": [
+            {
+                "Dest": "10.0.0.0/16",
+                "Target": "local",
+                "State": "active"
+            },
+            {
+                "Dest": "0.0.0.0/0",
+                "Target": "igw-0056c21afeb45fb9e",
+                "State": "active"
+            }
+        ],
+        "Assoc": [
+            {
+                "Subnet": "subnet-0fe1ed7254c1c6902",
+                "Main": false
+            }
+        ]
+    }
+]
+```
+
+두 경로가 같이 있는 게 중요하다. 라우팅은 더 좁은(prefix가 긴) 경로를 먼저 보기 때문에,
+VPC 안 주소(`10.0.0.0/16`)로 가는 패킷은 `local`로 가고 그 외 전부(`0.0.0.0/0`)가
+인터넷 게이트웨이로 간다. `0.0.0.0/0` 하나만 있어도 VPC 안 통신이 끊기지 않는 이유가 이것이다.
+
+같은 VPC의 두 테이블을 나란히 보면 차이가 분명하다.
+
+```
+$ aws ec2 describe-route-tables --filters Name=vpc-id,Values=vpc-073da2c81325130e7 \
+    --query 'RouteTables[].{ID:RouteTableId,Main:Associations[0].Main,Dests:Routes[].DestinationCidrBlock}'
+[
+    {
+        "ID": "rtb-0103d9dd91fc511ce",
+        "Main": true,
+        "Dests": [
+            "10.0.0.0/16"
+        ]
+    },
+    {
+        "ID": "rtb-0f75736e47022a4fd",
+        "Main": false,
+        "Dests": [
+            "10.0.0.0/16",
+            "0.0.0.0/0"
+        ]
+    }
+]
+```
+
+### 2-5. 여기까지 각 요소가 맡은 역할
+
+| 요소 | 역할 | 없으면 |
+|---|---|---|
+| VPC `10.0.0.0/16` | 내 전용 사설 네트워크 범위 | 리소스를 둘 네트워크 자체가 없다 |
+| 퍼블릭 서브넷 `10.0.1.0/24` | VPC 안에서 실제로 인스턴스가 들어가는 구역(가용 영역 하나에 속함) | 인스턴스를 배치할 자리가 없다 |
+| 인터넷 게이트웨이 | VPC와 인터넷 사이의 출입구. 사설 IP와 퍼블릭 IP를 서로 바꿔 준다 | 패킷이 VPC 밖으로 나갈 통로가 없다 |
+| 라우팅 테이블의 `0.0.0.0/0 → igw` | VPC 밖으로 갈 패킷을 게이트웨이로 보내라는 지시 | 게이트웨이가 붙어 있어도 패킷이 거기로 안 간다 |
+| 서브넷의 퍼블릭 IP 자동 할당 | 인스턴스가 인터넷에서 찾아올 수 있는 주소를 받게 함 | 사설 IP만 있어 밖에서 도달할 수 없다 |
+
+이 다섯 개 중 하나만 빠져도 외부 접속이 안 된다. 뒤의 트러블슈팅에 실제로 이 중 하나가
+빠져서 막혔던 기록이 있다.
