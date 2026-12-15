@@ -687,3 +687,84 @@ $ curl -s https://checkip.amazonaws.com
 두 번째 명령은 "바깥에서 보는 내 주소"를 돌려주는데, 그 값이 인스턴스의 퍼블릭 IP와
 같다. 인스턴스에는 `10.0.1.60`밖에 없는데 밖에서는 `54.180.246.159`로 보인다는 뜻이고,
 사설 IP와 퍼블릭 IP를 바꿔 주는 일을 인터넷 게이트웨이가 한다는 것이 이 한 줄로 확인된다.
+
+## 5. 웹 서버 설치와 사이트 배포
+
+### 5-1. Nginx 설치
+
+```
+$ sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx
+
+$ nginx -v
+nginx version: nginx/1.28.3 (Ubuntu)
+```
+
+웹 서버로 Nginx를 고른 이유는 Ubuntu 저장소에 패키지가 있어서 설치 한 번으로 서비스
+등록까지 끝나고, 뒤에서 할 리버스 프록시와 HTTPS 적용도 같은 설정 파일에서 이어서
+할 수 있기 때문이다.
+
+```
+$ systemctl is-active nginx
+active
+$ systemctl is-enabled nginx
+enabled
+$ systemctl status nginx --no-pager | head -5
+● nginx.service - A high performance web server and a reverse proxy server
+     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)
+     Active: active (running) since Tue 2026-12-15 12:52:29 UTC; 5s ago
+```
+
+`enabled`라서 인스턴스를 재부팅해도 다시 뜬다. 실제로 켜고 듣고 있는 포트도 확인했다.
+
+```
+$ sudo ss -tlnp | grep -E ":(80|443)"
+LISTEN 0      511          0.0.0.0:80        0.0.0.0:*
+LISTEN 0      511             [::]:80           [::]:*
+```
+
+80번만 듣고 있고 443번은 아직 없다. HTTPS는 뒤(보너스 1)에서 붙인다.
+
+### 5-2. 올린 사이트
+
+기본 안내 페이지 대신 m1-1 미션에서 만든 포트폴리오 사이트를 올렸다. 이 미션 제목이
+"내가 만든 웹사이트를 인터넷에 올려 누구나 쓰게 하기"라서, 앞 미션에서 직접 만든
+사이트를 그대로 쓰는 게 맞다고 봤다.
+
+```
+$ tar czf - index.html css js images | ssh -i ~/.ssh/m3-2-key.pem ubuntu@54.180.246.159 \
+    'mkdir -p ~/site && tar xzf - -C ~/site'
+
+$ sudo rm -f /var/www/html/index.nginx-debian.html
+$ sudo cp -r ~/site/. /var/www/html/
+$ sudo chown -R root:root /var/www/html
+$ ls -l /var/www/html
+total 20
+drwxr-xr-x 2 root root 4096 Dec 15 12:52 css
+drwxr-xr-x 2 root root 4096 Dec 15 12:52 images
+-rw-r--r-- 1 root root 4700 Dec 15 12:52 index.html
+drwxr-xr-x 2 root root 4096 Dec 15 12:52 js
+```
+
+`scp -r` 대신 `tar`로 묶어 파이프로 넘긴 이유는, 디렉터리 구조와 파일 권한이 한 번에
+그대로 옮겨 가고 전송도 한 번으로 끝나기 때문이다.
+
+옮긴 뒤 macOS가 만드는 `._`로 시작하는 파일이 같이 따라간 걸 발견해서 지웠다. 자세한
+건 [troubleshooting.md](troubleshooting.md) 1번에 적었다.
+
+### 5-3. 인스턴스 내부 응답 (미션 요구사항 2)
+
+```
+$ curl -sI http://localhost | head -6
+HTTP/1.1 200 OK
+Server: nginx/1.28.3 (Ubuntu)
+Date: Tue, 15 Dec 2026 12:52:53 GMT
+Content-Type: text/html
+Content-Length: 4700
+Last-Modified: Tue, 15 Dec 2026 12:52:53 GMT
+
+$ curl -s http://localhost | grep -m1 "<title>"
+  <title>유창희 | 포트폴리오</title>
+```
+
+`Content-Length: 4700`이 올린 `index.html`의 크기와 같고 제목도 내 사이트 제목이다.
+Nginx 기본 안내 페이지가 아니라 내가 올린 페이지가 응답된 것이 이 둘로 확인된다.
