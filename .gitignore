@@ -1,0 +1,14 @@
+# 프라이빗 키 (저장소에 절대 올리지 않음)
+*.pem
+*.ppk
+id_rsa*
+
+# AWS 자격 증명과 환경변수 파일
+credentials*
+accesskey*
+.env
+*.env
+secrets*
+
+# OS
+.DS_Store
