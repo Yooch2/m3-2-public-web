@@ -393,3 +393,127 @@ $ aws ec2 describe-route-tables --filters Name=vpc-id,Values=vpc-073da2c81325130
 
 이 다섯 개 중 하나만 빠져도 외부 접속이 안 된다. 뒤의 트러블슈팅에 실제로 이 중 하나가
 빠져서 막혔던 기록이 있다.
+
+## 3. 보안 그룹
+
+### 3-1. 생성
+
+```
+$ aws ec2 create-security-group --group-name m3-2-web-sg \
+    --description "m3-2 web server: HTTP/HTTPS public, SSH from my IP only" \
+    --vpc-id vpc-073da2c81325130e7 \
+    --tag-specifications 'ResourceType=security-group,Tags=[{Key=Name,Value=m3-2-web-sg}]' \
+    --query 'GroupId' --output text
+sg-05b28a66f73927067
+```
+
+만든 직후 상태다.
+
+```
+$ aws ec2 describe-security-groups --group-ids sg-05b28a66f73927067 \
+    --query 'SecurityGroups[].{In:IpPermissions,Out:IpPermissionsEgress[].{Proto:IpProtocol,Cidr:IpRanges[].CidrIp}}'
+[
+    {
+        "In": [],
+        "Out": [
+            {
+                "Proto": "-1",
+                "Cidr": [
+                    "0.0.0.0/0"
+                ]
+            }
+        ]
+    }
+]
+```
+
+인바운드는 비어 있고 아웃바운드는 전체 허용(`-1`은 모든 프로토콜)이다. 보안 그룹은
+기본이 "들어오는 건 다 막고 나가는 건 다 허용"이라 들어올 포트는 직접 적어 줘야 한다.
+나가는 쪽을 열어 둔 덕분에 인스턴스에서 `apt-get`으로 패키지를 받을 수 있다.
+
+### 3-2. SSH(22) — 내 IP에서만
+
+먼저 내 공인 IP를 확인했다.
+
+```
+$ curl -s https://checkip.amazonaws.com
+112.166.158.21
+```
+
+```
+$ aws ec2 authorize-security-group-ingress --group-id sg-05b28a66f73927067 \
+    --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=112.166.158.21/32,Description='my laptop only'}]" \
+    --query 'SecurityGroupRules[].{ID:SecurityGroupRuleId,Port:FromPort,Cidr:CidrIpv4}'
+[
+    {
+        "ID": "sgr-0aa2e41a32911ee1d",
+        "Port": 22,
+        "Cidr": "112.166.158.21/32"
+    }
+]
+```
+
+`/32`는 주소 하나만 가리킨다. SSH를 `0.0.0.0/0`으로 열면 인터넷 전체가 22번 포트에
+접근할 수 있게 되고, 공개 IP를 가진 서버는 자동화된 로그인 시도를 계속 받는다.
+웹 서버와 달리 SSH는 나 말고 누가 쓸 일이 없으므로 출처를 좁히는 비용이 없다.
+
+### 3-3. HTTP(80) — 누구나
+
+```
+$ aws ec2 authorize-security-group-ingress --group-id sg-05b28a66f73927067 \
+    --ip-permissions "IpProtocol=tcp,FromPort=80,ToPort=80,IpRanges=[{CidrIp=0.0.0.0/0,Description='public web'}]" \
+    --query 'SecurityGroupRules[].{ID:SecurityGroupRuleId,Port:FromPort,Cidr:CidrIpv4}'
+[
+    {
+        "ID": "sgr-0ae052a633bd1b392",
+        "Port": 80,
+        "Cidr": "0.0.0.0/0"
+    }
+]
+```
+
+여기는 반대로 전체에 열어야 한다. 미션 제목이 "누구나 쓰게 하기"고, 방문자가 누구일지
+미리 알 수 없는 것이 웹 서비스이기 때문이다. 같은 `0.0.0.0/0`이라도 80번 하나만 여는
+것과 전체 포트를 여는 것은 다르다. 전자는 웹 서버 프로세스 하나만 노출되지만, 후자는
+그 서버에서 실행 중인 모든 포트가 노출된다.
+
+### 3-4. 최종 인바운드와 금지 규칙 확인
+
+```
+$ aws ec2 describe-security-group-rules --filters Name=group-id,Values=sg-05b28a66f73927067 \
+    --query 'SecurityGroupRules[?IsEgress==`false`].{Proto:IpProtocol,From:FromPort,To:ToPort,Cidr:CidrIpv4,Desc:Description}' --output table
+----------------------------------------------------------------
+|                  DescribeSecurityGroupRules                  |
++--------------------+------------------+-------+--------+-----+
+|        Cidr        |      Desc        | From  | Proto  | To  |
++--------------------+------------------+-------+--------+-----+
+|  0.0.0.0/0         |  public web      |  80   |  tcp   |  80 |
+|  112.166.158.21/32 |  my laptop only  |  22   |  tcp   |  22 |
++--------------------+------------------+-------+--------+-----+
+```
+
+미션이 금지한 "0.0.0.0/0에 전체 포트 허용" 규칙이 없다는 것도 조회로 확인했다.
+프로토콜이 `-1`(전체)이거나 포트 범위가 `0-65535`인 인바운드 규칙을 걸러 봤고 결과가
+빈 목록이다.
+
+```
+$ aws ec2 describe-security-group-rules --filters Name=group-id,Values=sg-05b28a66f73927067 \
+    --query 'SecurityGroupRules[?IsEgress==`false` && (IpProtocol==`-1` || (FromPort==`0` && ToPort==`65535`))]'
+[]
+```
+
+### 3-5. 보안 그룹과 IAM의 역할 차이
+
+둘 다 "제한"이지만 막는 대상이 다르다.
+
+| | 보안 그룹 | IAM |
+|---|---|---|
+| 무엇을 막나 | 인스턴스로 들어오고 나가는 **네트워크 패킷** | AWS API를 호출하는 **사람·프로그램의 작업** |
+| 기준 | 포트, 프로토콜, 출발지 IP | 누가(Principal), 어떤 액션을, 어떤 리소스에 |
+| 이번 실습의 예 | 22번은 내 IP만, 80번은 전체 | `codyssey-m3-2`는 서울 리전 EC2/VPC만 |
+| 뚫렸을 때 | 서버의 열린 포트에 아무나 접근 | 계정 전체의 리소스를 생성·삭제당함 |
+
+예를 들어 SSH 키가 유출되면 보안 그룹의 IP 제한이 접속을 막아 주지만, IAM 액세스 키가
+유출되면 보안 그룹과 상관없이 콘솔/API로 인스턴스를 새로 만들거나 지울 수 있다.
+그래서 둘 중 하나만 조여서는 부족하고, 이번 실습에서도 양쪽을 다 좁혔다.
+
