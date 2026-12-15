@@ -852,3 +852,187 @@ Nginx (0.0.0.0:80) → /var/www/html/index.html → 200 OK
 타임아웃과 `Connection refused`가 갈리는 지점이 중요하다. 거절 응답이 온다는 건
 네트워크 경로는 뚫렸고 그 포트에 프로세스가 없다는 뜻이라서, 보안 그룹이 아니라
 서버 쪽을 봐야 한다는 신호가 된다.
+
+## 7. (보너스 2) Docker 컨테이너로 웹 서비스 배포
+
+### 7-1. 구성을 바꾼 이유
+
+여기까지는 호스트의 Nginx가 `/var/www/html`의 파일을 직접 내보내고 있었다. 이걸
+**컨테이너가 사이트를 서비스하고, 호스트 Nginx는 앞에서 받아 넘기기만 하는** 구조로 바꿨다.
+
+```
+[ 바깥 ] →  호스트 Nginx :80  →  컨테이너 :8080→80  →  사이트 파일
+            (받아서 넘김)         (실제 서비스)
+```
+
+이렇게 나눈 이유는 두 가지다.
+
+1. 사이트를 바꿀 때 호스트를 건드리지 않아도 된다. 이미지를 새로 만들어 컨테이너만
+   갈아 끼우면 되고, 문제가 생기면 이전 이미지로 되돌리면 된다.
+2. 뒤에서 붙일 HTTPS 인증서를 호스트 Nginx 한 곳에서만 관리하면 된다. 컨테이너는
+   평문 HTTP만 다루고 암호화는 앞단이 책임진다.
+
+### 7-2. Docker 설치
+
+```
+$ sudo apt-get install -y -qq docker.io
+$ docker --version
+Docker version 29.1.3, build 29.1.3-0ubuntu4.1
+$ systemctl is-active docker
+active
+$ systemctl is-enabled docker
+enabled
+```
+
+Docker 공식 저장소를 추가하지 않고 Ubuntu 저장소의 `docker.io`를 썼다. 이번에 필요한
+기능이 이미지 빌드와 컨테이너 실행뿐이라, 저장소 키를 추가하는 단계를 늘릴 이유가 없었다.
+
+### 7-3. 이미지
+
+빌드에 쓴 파일은 저장소의 [infra/container/](../infra/container/)에 있다.
+
+`Dockerfile`:
+
+```dockerfile
+FROM nginx:1.27-alpine
+COPY default.conf /etc/nginx/conf.d/default.conf
+COPY site/ /usr/share/nginx/html/
+EXPOSE 80
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -q -O- http://127.0.0.1/health || exit 1
+```
+
+베이스 이미지를 `alpine` 판으로 고른 이유는 내보낼 것이 정적 파일뿐이라 큰 이미지가
+필요 없기 때문이다. `HEALTHCHECK`를 넣으면 컨테이너가 스스로 상태를 확인하고 그 결과가
+`docker ps`의 `STATUS`에 `healthy`로 나온다. 프로세스가 떠 있는 것과 응답을 돌려주는
+것은 다른 일이라, 떠 있지만 응답하지 못하는 상태를 구분하려면 이런 확인이 필요하다.
+
+`default.conf`에 헬스체크 경로를 넣었다.
+
+```nginx
+location = /health {
+    default_type text/plain;
+    add_header Cache-Control "no-store" always;
+    return 200 "OK\n";
+}
+```
+
+`location =`은 정확히 그 경로일 때만 맞는다는 뜻이고, 파일을 읽지 않고 `return`으로
+바로 응답하므로 디스크가 어떤 상태든 같은 답이 나온다. `no-store`를 넣은 이유는
+헬스체크 응답이 캐시되면 서버가 죽은 뒤에도 "OK"를 받을 수 있기 때문이다.
+
+빌드 결과다.
+
+```
+$ cd ~/app && sudo docker build -t m3-2-portfolio:1.0 .
+...
+Successfully built 03d2feacb07f
+Successfully tagged m3-2-portfolio:1.0
+
+$ sudo docker images m3-2-portfolio
+IMAGE                ID             DISK USAGE   CONTENT SIZE   EXTRA
+m3-2-portfolio:1.0   03d2feacb07f       74.1MB         21.2MB
+```
+
+### 7-4. 컨테이너 실행과 포트 매핑
+
+```
+$ sudo docker run -d --name portfolio --restart unless-stopped \
+    -p 127.0.0.1:8080:80 m3-2-portfolio:1.0
+b2c23182c870ae18a605c501d5ea82a51db79e1b9ef30dcc965e9a4c5f9fbdfd
+```
+
+- **이미지**: `m3-2-portfolio:1.0`
+- **포트 매핑**: `127.0.0.1:8080 → 컨테이너 80`
+- **재시작 정책**: `unless-stopped` (인스턴스를 재부팅해도 컨테이너가 다시 뜬다)
+
+`-p 8080:80`이 아니라 `-p 127.0.0.1:8080:80`으로 쓴 것이 중요하다. 앞에 IP를 적지
+않으면 Docker가 모든 인터페이스(`0.0.0.0`)에 포트를 열고, 그 규칙을 iptables에 직접
+넣기 때문에 보안 그룹에서 8080을 막아 두지 않았다면 바깥에서 컨테이너에 바로 닿을 수
+있다. 루프백에만 묶어 두면 들어오는 길이 호스트 Nginx 하나로 고정된다.
+
+```
+$ sudo docker ps
+CONTAINER ID   IMAGE                COMMAND                  CREATED         STATUS                   PORTS                    NAMES
+b2c23182c870   m3-2-portfolio:1.0   "/docker-entrypoint.…"   9 seconds ago   Up 8 seconds (healthy)   127.0.0.1:8080->80/tcp   portfolio
+```
+
+![docker ps 결과](images/docker-ps.png)
+
+`STATUS`가 `Up ... (healthy)`다. 컨테이너가 떠 있는 것과 `/health`가 200을 돌려주는
+것이 모두 확인된 상태다.
+
+### 7-5. 호스트 Nginx를 리버스 프록시로 전환
+
+적용한 설정은 [infra/nginx/m3-2-site.conf](../infra/nginx/m3-2-site.conf)다.
+
+```nginx
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+`X-Forwarded-For`를 넘기는 이유는, 프록시를 거치면 컨테이너 입장에서 모든 요청이
+호스트(`172.17.0.1`)에서 온 것으로 보이기 때문이다. 원래 방문자 IP를 로그에 남기려면
+헤더로 따로 전달해야 한다.
+
+바꾸기 전에 원본을 백업하고, 적용 전에 문법 검사를 했다.
+
+```
+$ sudo cp /etc/nginx/sites-available/default /etc/nginx/sites-available/default.bak
+$ sudo cp /tmp/m3-2-site.conf /etc/nginx/sites-available/default
+$ sudo nginx -t
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+$ sudo systemctl reload nginx
+```
+
+`restart`가 아니라 `reload`를 쓴 이유는 처리 중인 연결을 끊지 않고 설정만 다시 읽기
+때문이다. `nginx -t`를 먼저 돌리는 것도 같은 이유로, 문법이 틀린 설정으로 재시작하면
+웹 서버가 아예 안 뜬다.
+
+### 7-6. 검증
+
+인스턴스 안에서:
+
+```
+$ curl -sI http://localhost | head -4
+HTTP/1.1 200 OK
+Server: nginx/1.28.3 (Ubuntu)
+...
+$ curl -s http://localhost/health
+OK
+```
+
+바깥(내 노트북)에서:
+
+```
+$ curl -sI http://54.180.246.159 | head -3
+HTTP/1.1 200 OK
+Server: nginx/1.28.3 (Ubuntu)
+
+$ curl -s -w "\nHTTP %{http_code}\n" http://54.180.246.159/health
+OK
+HTTP 200
+```
+
+![브라우저에서 /health 호출 결과](images/external-health.png)
+
+응답 헤더의 `Server`가 호스트 Nginx 버전(`1.28.3 (Ubuntu)`)으로 나오고, 컨테이너 안의
+Nginx는 `1.27.5`다. 바깥에서는 프록시만 보이고 뒤에 무엇이 있는지는 드러나지 않는다.
+
+이로써 미션이 요구한 두 검증 방식이 모두 확인됐다.
+
+| 방식 | 결과 |
+|---|---|
+| (A) 브라우저로 `http://54.180.246.159` | 포트폴리오 페이지 정상 표시 |
+| (B) `GET http://54.180.246.159/health` | `200`, 본문 `OK` |
